@@ -127,16 +127,15 @@ def build_full(task_id: str, salt: str) -> Path:
     tdays = pl.read_parquet(CLEAN / "trading_days.parquet")["date"].sort()
 
     # --- split terms
-    # Massive fundamentals and Benzinga EPS restate share counts and per-share values in
-    # *today's* split terms (AAPL 2010 shares read 25.4B = 0.91B x 28). That is look-ahead,
-    # so every such value is converted back to the share terms in force at its asof date:
-    #   C_t = cumulative product of split price factors (falls on forward splits)
-    #   shares_at(t) = shares_adj * C_last / C_t ;  per_share_at(t) = ps_adj * C_t / C_last
+    # C_t = cumulative product of split price factors per security (falls on forward splits).
+    # Benzinga restates EPS in *today's* split terms (AAPL Q4 FY2015 reads 0.49, reported 1.96),
+    # which is look-ahead; it is converted back to the terms in force at its asof date:
+    #   per_share_at(t) = ps_adj * C_t / C_last.  SEC values are as filed and need no conversion.
     full = (pl.scan_parquet(CLEAN / "panel" / "*.parquet").filter(pl.col("type") == "CS").collect()
               .sort("security_id", "date")
               .with_columns(pl.col("split_price_factor").cum_prod().over("security_id").alias("_C")))
     full = full.with_columns(pl.col("_C").last().over("security_id").alias("_C_last"))
-    cfac = full.select("security_id", "date", "_C", "_C_last").sort("date")
+    cfac_sec = full.select("security_id", "date", "_C", "_C_last").sort("date")
 
     # --- prices
     p = full.filter(pl.col("liq_rank") <= PRICE_UNIVERSE)
@@ -144,7 +143,7 @@ def build_full(task_id: str, salt: str) -> Path:
     sids = _sid_map(p["security_id"].unique().sort().to_list(), salt)
     p = p.join(sids, on="security_id")
     first_seen = p.group_by("security_id", "sid").agg(pl.col("date").min().alias("first_seen"))
-    cfac = cfac.join(sids, on="security_id").select("sid", "date", "_C", "_C_last").sort("date")
+    cfac = cfac_sec.join(sids, on="security_id").select("sid", "date", "_C", "_C_last").sort("date")
 
     def to_pit(df: pl.DataFrame, at: str, shares_cols: list[str], per_share_cols: list[str]) -> pl.DataFrame:
         df = df.sort(at).join_asof(cfac.rename({"date": "_cd"}), left_on=at, right_on="_cd", by="sid",
@@ -154,15 +153,22 @@ def build_full(task_id: str, salt: str) -> Path:
                              + [pl.col(c) / ratio for c in per_share_cols if c in df.columns])
         return df.drop("_cd", "_C", "_C_last")
 
-    # Market cap: close_t x reported shares (today's terms) x C_last / C_t.
-    f = pl.read_parquet(CLEAN / "fundamentals.parquet")
-    shares = (f.filter(pl.col("timeframe") == "quarterly")
-               .select("cik", "asof_date",
-                       pl.coalesce("basic_shares_outstanding", "diluted_shares_outstanding").alias("_shares"))
-               .drop_nulls().unique(["cik", "asof_date"], keep="last").sort("asof_date"))
+    # Market cap: close_t x shares as filed (cover page, else weighted basic) x C_then / C_t,
+    # i.e. adjusted for splits between the share count's date and t.
+    f = pl.read_parquet(CLEAN / "fundamentals_sec.parquet")
+    shares = (f.select("cik", "asof_date",
+                       pl.coalesce("shares_outstanding", "shares_basic_wavg").alias("_shares"),
+                       pl.when(pl.col("shares_outstanding").is_not_null()).then(pl.col("shares_outstanding_date"))
+                         .otherwise(pl.col("period_end")).alias("_sh_asof"))
+               .drop_nulls().sort("asof_date", "_sh_asof").unique(["cik", "asof_date"], keep="last")
+               .sort("asof_date"))
     p = p.sort("date").join_asof(shares.rename({"asof_date": "_sh_date"}), left_on="date", right_on="_sh_date",
                                  by="cik", strategy="backward", tolerance="400d")
-    p = p.with_columns((pl.col("close") * pl.col("_shares") * pl.col("_C_last") / pl.col("_C")).alias("_mcap"))
+    p = (p.sort("_sh_asof")
+          .join_asof(cfac_sec.select("security_id", pl.col("date").alias("_c_d"), pl.col("_C").alias("_C_then")),
+                     left_on="_sh_asof", right_on="_c_d", by="security_id", strategy="backward")
+          .with_columns(pl.col("_C_then").fill_null(1.0)))
+    p = p.with_columns((pl.col("close") * pl.col("_shares") * pl.col("_C_then") / pl.col("_C")).alias("_mcap"))
     p = p.with_columns(
         pl.col("_mcap").rank("average").over("date").truediv(pl.col("_mcap").count().over("date")).alias("mcap_pct"))
 
@@ -200,15 +206,24 @@ def build_full(task_id: str, salt: str) -> Path:
         df.write_parquet(out / f"{name}.parquet")
         print(f"{name}: {df.height:,} rows")
 
-    # --- fundamentals (cik -> every share class sid)
-    money = [c for c, t in f.schema.items() if t == pl.Float64 and "per_share" not in c]
+    # --- fundamentals from SEC XBRL, as first filed (cik -> every share class sid)
+    from .sec import FIELDS
+    scaled = [c for c, (kind, _) in FIELDS.items() if kind not in ("eps", "dps") and c in f.columns]
     fund = (f.join(cik_sid, on="cik").join(kmap, on="cik")
-             .with_columns([pl.col(c) * pl.col("k") for c in money])
-             .drop("cik", "k", "tickers", "api_filing_date", "public_date"))
-    fund = to_pit(fund, "asof_date",
-                  shares_cols=["basic_shares_outstanding", "diluted_shares_outstanding"],
-                  per_share_cols=["basic_earnings_per_share", "diluted_earnings_per_share"])
+             .with_columns([pl.col(c) * pl.col("k") for c in scaled])
+             .drop("cik", "k", "accn"))          # accession numbers embed the filer's CIK
     finish(fund, "fundamentals")
+
+    # --- static security attributes: SEC SIC industry (current value; rarely changes)
+    sic = pl.read_parquet(CLEAN / "sic.parquet").select("cik", pl.col("sic").cast(pl.Int32, strict=False))
+    sec = (p.select("sid", "cik").unique("sid").join(sic, on="cik", how="left")
+             .with_columns((pl.col("sic") // 100).alias("sic2"))
+             .with_columns(pl.col("sic2").cut([9, 14, 17, 39, 49, 51, 59, 67, 89], labels=[
+                 "agriculture", "mining", "construction", "manufacturing", "transport_utilities",
+                 "wholesale", "retail", "finance", "services", "other"]).cast(pl.String).alias("sic_division"))
+             .select("sid", "sic2", "sic_division").sort("sid"))
+    sec.write_parquet(out / "securities.parquet")
+    print(f"securities: {sec.height:,} sids, {sec['sic2'].is_not_null().mean():.1%} with SIC")
 
     # --- ticker-keyed events: map (ticker, date) to the security trading under that ticker then.
     tick_hist = (pl.scan_parquet(CLEAN / "panel" / "*.parquet").filter(pl.col("type") == "CS")
@@ -309,6 +324,8 @@ def build_bundle(task_id: str, cutoff: str, out: Path, start: str | None = None)
         d = pl.read_parquet(full / f"{name}.parquet").filter(pl.col("avail_date") <= cut)
         d.write_parquet(out / f"{name}.parquet")
     pl.read_parquet(full / "benchmarks.parquet").filter(pl.col("date") <= cut).write_parquet(out / "benchmarks.parquet")
+    sids_seen = p["sid"].unique().implode()
+    pl.read_parquet(full / "securities.parquet").filter(pl.col("sid").is_in(sids_seen)).write_parquet(out / "securities.parquet")
     tdays.write_parquet(out / "trading_days.parquet")
     print(f"bundle -> {out} (cutoff {cutoff}): {p.height:,} price rows")
     return out
