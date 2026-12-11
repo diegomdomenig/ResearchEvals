@@ -81,6 +81,10 @@ def load_snapshots() -> pl.DataFrame:
     etf_name = pl.col("name").str.to_uppercase().fill_null("").str.contains(
         r"\bETF\b|\bETN\b|ISHARES|SPDR|POWERSHARES|PROSHARES|DIREXION|QQQ TRUST|\bINDEX FUND\b|SELECT SECTOR")
     s = s.with_columns(pl.when(etf_name & (pl.col("type") == "CS")).then(pl.lit("ETF")).otherwise(pl.col("type")).alias("type"))
+    # Before ~2019 Massive types many ADRs as CS (TSM, SAP, TM); after that they are ADRC.
+    adr_name = pl.col("name").str.to_uppercase().fill_null("").str.contains(
+        r"\bADRS?\b|\bADS\b|SPONSORED|REPSTG|REPTG|\bGDS\b|AMERICAN DEPOSITARY")
+    s = s.with_columns(pl.when(adr_name & (pl.col("type") == "CS")).then(pl.lit("ADRC")).otherwise(pl.col("type")).alias("type"))
     s = s.filter(pl.col("type").is_in(list(TYPE_PRIORITY)))
     # FIGIs are sometimes missing in some snapshots for the same (ticker, cik): fill within the group
     # so the security_id doesn't switch mid-history.

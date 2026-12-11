@@ -201,9 +201,72 @@ def short_interest(m: Massive, workers: int) -> None:
     _run_units("short_interest", [unit(y) for y in range(2017, TODAY.year + 1)], workers)
 
 
+SEC_MAX_RPS = 8   # SEC's fair-access limit is 10 requests/second
+
+
+def sec_sic(m: Massive, workers: int) -> None:
+    """SIC industry codes per CIK from SEC EDGAR submissions (current values, not point-in-time;
+    a company's SIC rarely changes). CIKs come from the built panel's common stocks and ADRs.
+
+    SEC requires a User-Agent with a contact: set SEC_USER_AGENT in .env,
+    e.g. SEC_USER_AGENT="ResearchEvals you@example.com".
+    """
+    import threading
+    import time
+
+    import polars as pl
+    import requests
+
+    from .config import CLEAN, env
+
+    ua = env("SEC_USER_AGENT")
+    if not ua:
+        raise RuntimeError('Set SEC_USER_AGENT in .env, e.g. SEC_USER_AGENT="ResearchEvals you@example.com"')
+    ciks = (pl.scan_parquet(CLEAN / "panel" / "*.parquet")
+              .filter(pl.col("type").is_in(["CS", "ADRC"]), pl.col("cik").is_not_null())
+              .select("cik").unique().collect()["cik"].sort().to_list())
+    lock = threading.Lock()
+    last = [0.0]
+
+    def throttled_get(url: str) -> requests.Response:
+        for attempt in range(6):
+            with lock:
+                wait = last[0] + 1.0 / SEC_MAX_RPS - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                last[0] = time.monotonic()
+            r = requests.get(url, headers={"User-Agent": ua}, timeout=60)
+            if r.status_code in (429, 503):
+                time.sleep(2 ** attempt)
+                continue
+            return r
+        return r
+
+    def unit(i: int, chunk: list[str]):
+        def fn() -> pd.DataFrame:
+            rows = []
+            for cik in chunk:
+                r = throttled_get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json")
+                if r.status_code == 404:
+                    continue
+                r.raise_for_status()
+                j = r.json()
+                rows.append({"cik": cik, "sec_name": j.get("name"), "sic": j.get("sic") or None,
+                             "sic_description": j.get("sicDescription") or None,
+                             "entity_type": j.get("entityType"), "category": j.get("category"),
+                             "state_of_incorporation": j.get("stateOfIncorporation"),
+                             "fiscal_year_end": j.get("fiscalYearEnd")})
+            return pd.DataFrame(rows)
+        return RAW / "sec_sic" / f"chunk_{i:04d}.parquet", dt.date(2000, 1, 1), fn
+
+    size = 250
+    _run_units("sec_sic", [unit(i, ciks[k:k + size]) for i, k in enumerate(range(0, len(ciks), size))], workers)
+
+
 JOBS = {
     "bars": bars, "tickers": tickers, "corp_actions": corp_actions, "fundamentals": fundamentals,
     "filings": filings, "earnings": earnings, "news": news, "short_interest": short_interest,
+    "sec_sic": sec_sic,   # run after alpha_eval.panel (needs the CIK list)
 }
 
 

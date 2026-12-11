@@ -64,6 +64,31 @@ be used.
   publication lag.
 - `benchmarks.parquet`: SPY, QQQ, IWM, the sector SPDRs, rates and commodity ETFs.
 
+## Task datasets (`alpha_eval/task.py`)
+
+A task applies one secret salt to the clean data. It produces an anonymized, point-in-time dataset
+at `data/tasks/<id>/full/`, which the scorer uses and agents never see. An agent's bundle is that
+dataset cut off at a date, with any target whose horizon crosses the cutoff nulled.
+
+- Stock IDs are random per task. Ticker, name, CIK and FIGI are removed.
+- Dollar amounts and share counts are multiplied by a secret per-firm constant in [¼, 4]. Ratios,
+  per-share values and growth rates stay exact; true size is given as `mcap_pct`.
+- News headlines have company names and tickers replaced by `<CO>` (about 66% of headlines contain
+  at least one).
+- A stock's rows start once it ranks in the top 5,000 by liquidity. Its older events are delivered
+  then (`avail_date`).
+- Share counts and EPS are converted back to the share terms in force on their `asof_date`. Massive
+  and Benzinga restate them in today's terms, which would reveal future splits.
+
+## Data-quality findings
+
+- **Massive fundamentals are survivorship-biased.** In 2010, among top-1,000 stocks, 98.5% of
+  companies still alive today have fundamentals, against 20% of those that later delisted. They
+  are also restated, and split-adjusted to today. Massive fundamentals are being replaced with SEC
+  XBRL companyfacts (values as filed, including dead companies). Until then, `fundamentals` in the
+  task data must not be used.
+- Benzinga earnings EPS is split-adjusted to today; the task builder corrects it.
+
 ## Known limitations
 
 - Delisting returns are missing: a target is null once a security stops trading.
